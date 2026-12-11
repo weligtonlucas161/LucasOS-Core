@@ -10,6 +10,9 @@ class Monitor(Adw.Application):
         super().__init__(application_id='org.lucasos.TaskManager')
         self.history={k:deque([0]*60,maxlen=60) for k in ('CPU','Memória','Disco','Rede','GPU','Upload')}
         self.current='CPU'
+        self.cores=[deque([0]*60,maxlen=60) for _ in range(psutil.cpu_count() or 1)]
+        self.mini={}
+        self.per_core=True
         self.last=time.monotonic()
         self.net=psutil.net_io_counters(pernic=True)
         self.disk=psutil.disk_io_counters()
@@ -31,11 +34,13 @@ class Monitor(Adw.Application):
         self.buttons={}
         for name in ('CPU','Memória','Disco','Rede','GPU'):
             b=Gtk.Button(label=name); b.set_size_request(150,60); b.connect('clicked',self.select,name); left.append(b); self.buttons[name]=b
+            mini=Gtk.DrawingArea(); mini.set_content_height(35); mini.set_draw_func(self.draw_mini,name); left.append(mini); self.mini[name]=mini
         right=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12); right.set_hexpand(True); perf.append(right)
         self.title=Gtk.Label(label='CPU',xalign=0); self.title.add_css_class('title-1'); right.append(self.title)
         self.interfaces=Gtk.DropDown.new_from_strings(list(self.net) or ['—'])
         self.interfaces.connect('notify::selected',self.change_iface); right.append(self.interfaces)
         self.units=Gtk.DropDown.new_from_strings(['Mbps','MB/s']); self.units.connect('notify::selected',self.change_unit); right.append(self.units)
+        self.core_toggle=Gtk.CheckButton(label='Gráficos por processador lógico',active=True); self.core_toggle.connect('toggled',self.toggle_cores); right.append(self.core_toggle)
         self.graph=Gtk.DrawingArea(); self.graph.set_content_height(230); self.graph.set_draw_func(self.draw); right.append(self.graph)
         right.append(Gtk.Label(label='Últimos 60 segundos'))
         self.detail=Gtk.Label(xalign=0,wrap=True); right.append(self.detail)
@@ -115,9 +120,40 @@ class Monitor(Adw.Application):
         self.unit='Mbps' if self.units.get_selected()==0 else 'MB/s'
     def select(self,button,name):
         self.current=name; self.title.set_label(name)
+        self.core_toggle.set_visible(name=='CPU')
         self.interfaces.set_visible(name=='Rede'); self.units.set_visible(name=='Rede')
         self.graph.queue_draw()
+    def toggle_cores(self,button):
+        self.per_core=button.get_active(); self.graph.queue_draw()
+    def draw_mini(self,area,cr,w,h,name):
+        keys=[name]+(['Upload'] if name=='Rede' else [])
+        scale=max(1,max(max(self.history[k]) for k in keys)) if name in ('Rede','Disco') else 100
+        self.plot(cr,0,0,w,h,[self.history[k] for k in keys],scale)
+    def plot(self,cr,x,y,w,h,series,scale):
+        cr.save(); cr.translate(x,y); cr.rectangle(0,0,w,h); cr.clip()
+        cr.set_source_rgba(.5,.5,.5,.22); cr.set_line_width(1)
+        for i in range(11):
+            cr.move_to(i*w/10,0); cr.line_to(i*w/10,h)
+            cr.move_to(0,i*h/10); cr.line_to(w,i*h/10)
+        cr.stroke()
+        for n,values in enumerate(series):
+            cr.set_source_rgb(*((.25,.75,.48) if len(series)>1 and n==0 else (.35,.6,.95)))
+            cr.set_line_width(1.5)
+            for i,v in enumerate(values):
+                px=i*w/59; py=h-min(1,max(0,v)/scale)*h
+                if i==0: cr.move_to(px,py)
+                else: cr.line_to(px,py)
+            cr.stroke()
+        cr.restore()
     def draw(self,area,cr,w,h):
+        if self.current=='CPU' and self.per_core:
+            count=len(self.cores); cols=math.ceil(math.sqrt(count)); rows=math.ceil(count/cols)
+            cw=w/cols; ch=h/rows
+            for i,values in enumerate(self.cores):
+                x=(i%cols)*cw; y=(i//cols)*ch
+                self.plot(cr,x+2,y+15,max(1,cw-4),max(1,ch-17),[values],100)
+                cr.set_source_rgb(.5,.5,.5); cr.set_font_size(10); cr.move_to(x+4,y+11); cr.show_text('CPU '+str(i))
+            return
         cr.set_source_rgba(.5,.5,.5,.25); cr.set_line_width(1)
         for i in range(11):
             cr.move_to(i*w/10,0); cr.line_to(i*w/10,h); cr.move_to(0,i*h/10); cr.line_to(w,i*h/10)
@@ -158,6 +194,7 @@ class Monitor(Adw.Application):
         return groups
     def tick(self):
         now=time.monotonic(); dt=max(.001,now-self.last); self.last=now
+        for history,value in zip(self.cores,psutil.cpu_percent(percpu=True)): history.append(value)
         cpu=psutil.cpu_percent(); mem=psutil.virtual_memory(); swap=psutil.swap_memory()
         net=psutil.net_io_counters(pernic=True); a=net.get(self.iface); b=self.net.get(self.iface)
         rx=max(0,a.bytes_recv-b.bytes_recv)*8/dt/1e6 if a and b else 0
@@ -177,6 +214,10 @@ class Monitor(Adw.Application):
         labels={'CPU':f'{cpu:.1f}%','Memória':f'{mem.percent:.1f}%','Disco':f'{rd+wr:.2f} MB/s','Rede':f'↓ {rate(rx)}\n↑ {rate(tx)}','GPU':f'{gpu:.1f}%' if gpu is not None else 'Indisponível'}
         for k,v in labels.items(): self.buttons[k].set_label(k+'\n'+v)
         details={'CPU':f'Utilização: {cpu:.1f}%\nNúcleos lógicos: {psutil.cpu_count()}','Memória':f'Em uso: {mem.used/2**30:.2f} GiB\nTotal: {mem.total/2**30:.2f} GiB\nDisponível: {mem.available/2**30:.2f} GiB\nSwap: {swap.used/2**30:.2f} GiB','Disco':f'Leitura: {rd:.2f} MB/s\nGravação: {wr:.2f} MB/s','Rede':f'Recebimento: {rate(rx)}\nEnvio: {rate(tx)}\nTotal recebido: {a.bytes_recv/1e9:.3f} GB\nTotal enviado: {a.bytes_sent/1e9:.3f} GB' if a else 'Interface indisponível','GPU':labels['GPU']}
+        freq=psutil.cpu_freq()
+        details['CPU']+=f'\nNúcleos físicos: {psutil.cpu_count(logical=False) or "—"}\nProcessos: {len(psutil.pids())}\nTempo de atividade: {int(time.time()-psutil.boot_time())//3600} h {int(time.time()-psutil.boot_time())%3600//60} min'
+        if freq: details['CPU']+=f'\nFrequência atual: {freq.current/1000:.2f} GHz\nFrequência máxima: {freq.max/1000:.2f} GHz' if freq.max else f'\nFrequência atual: {freq.current/1000:.2f} GHz'
+        for mini in self.mini.values(): mini.queue_draw()
         temps=self.temperatures()
         if self.current in temps:
             readings=temps[self.current]
