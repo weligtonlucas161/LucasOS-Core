@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-import gi, psutil, time, os, math
+import gi, psutil, time, os, math, subprocess, configparser
+from pathlib import Path
 from collections import deque
 gi.require_version('Gtk','4.0')
 gi.require_version('Adw','1')
@@ -43,9 +44,69 @@ class Monitor(Adw.Application):
         self.search=Gtk.SearchEntry(placeholder_text='Pesquisar processos'); proc.append(self.search)
         scroll=Gtk.ScrolledWindow(vexpand=True); self.list=Gtk.ListBox(); scroll.set_child(self.list); proc.append(scroll)
         self.stack.add_titled(proc,'processes','Processos')
+        self.extra={}
+        for key,title in [('startup','Inicialização'),('users','Usuários'),('details','Detalhes'),('services','Serviços')]:
+            panel=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+            refresh=Gtk.Button(label='Atualizar'); refresh.connect('clicked',lambda b,k=key:self.refresh_extra(k)); panel.append(refresh)
+            sc=Gtk.ScrolledWindow(vexpand=True); listing=Gtk.ListBox(); sc.set_child(listing); panel.append(sc)
+            self.extra[key]=listing; self.stack.add_titled(panel,key,title)
+        settings=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12)
+        settings.set_margin_start(16); settings.set_margin_top(16)
+        settings.append(Gtk.Label(label='Tema',xalign=0))
+        theme=Gtk.DropDown.new_from_strings(['Sistema','Claro','Escuro'])
+        theme.connect('notify::selected',lambda w,p:Adw.StyleManager.get_default().set_color_scheme([Adw.ColorScheme.DEFAULT,Adw.ColorScheme.FORCE_LIGHT,Adw.ColorScheme.FORCE_DARK][w.get_selected()]))
+        settings.append(theme)
+        settings.append(Gtk.Label(label='Unidade de rede',xalign=0))
+        units=Gtk.DropDown.new_from_strings(['Mbps','MB/s'])
+        units.connect('notify::selected',lambda w,p:self.units.set_selected(w.get_selected()))
+        self.units.connect('notify::selected',lambda w,p:units.set_selected(w.get_selected()))
+        settings.append(units)
+        settings.append(Gtk.Label(label='Atualização: 1 segundo • Histórico: 60 segundos',xalign=0))
+        self.stack.add_titled(settings,'settings','Configurações')
+        self.stack.connect('notify::visible-child-name',lambda *a:self.refresh_extra(self.stack.get_visible_child_name()))
         self.status=Gtk.Label(); root.append(self.status)
         self.win.set_content(root); self.win.present()
         self.change_iface(); self.select(None,'CPU'); self.tick(); GLib.timeout_add_seconds(1,self.tick)
+    def refresh_extra(self,key):
+        if key not in self.extra: return
+        listing=self.extra[key]
+        while listing.get_first_child(): listing.remove(listing.get_first_child())
+        def add(value):
+            label=Gtk.Label(label=value,xalign=0,wrap=True,selectable=True)
+            label.set_margin_top(6); label.set_margin_bottom(6); listing.append(label)
+        if key=='startup':
+            entries={}
+            for directory in [Path('/etc/xdg/autostart'),Path(os.environ.get('XDG_CONFIG_HOME',str(Path.home()/'.config')))/'autostart']:
+                for path in directory.glob('*.desktop'): entries[path.name]=path
+            for name,path in sorted(entries.items()):
+                try:
+                    c=configparser.ConfigParser(interpolation=None,strict=False); c.read(path,encoding='utf-8')
+                    d=c['Desktop Entry']; hidden=d.get('Hidden','false').lower()=='true' or d.get('X-GNOME-Autostart-enabled','true').lower()=='false'
+                    add(d.get('Name',name)+' | '+('Desativado' if hidden else 'Configurado')+' | '+str(path))
+                except (OSError,ValueError,KeyError,configparser.Error): continue
+        elif key=='users':
+            totals={}
+            for p in psutil.process_iter(['username','memory_info','cpu_percent']):
+                try:
+                    d=p.info; u=d['username'] or 'Desconhecido'; t=totals.setdefault(u,[0,0,0]); t[0]+=1; t[1]+=d['memory_info'].rss if d['memory_info'] else 0; t[2]+=d['cpu_percent'] or 0
+                except (psutil.Error,TypeError): continue
+            sessions={u.name for u in psutil.users()}
+            for u,t in sorted(totals.items()): add(f'{u} | {t[0]} processos | RSS somado {t[1]/2**20:.1f} MiB | CPU {t[2]:.1f}%'+(' | Sessão ativa' if u in sessions else ''))
+        elif key=='details':
+            for p in psutil.process_iter(['pid','name','username','status','nice','memory_info','cpu_percent']):
+                try:
+                    d=p.info; m=d['memory_info'].rss/2**20 if d['memory_info'] else 0
+                    add(f"{d['pid']} | {d['name']} | {d['username']} | {d['status']} | nice {d['nice']} | CPU {d['cpu_percent'] or 0:.1f}% | RAM {m:.1f} MiB")
+                except (psutil.Error,TypeError): continue
+        elif key=='services':
+            for scope,args in [('Sistema',[]),('Usuário',['--user'])]:
+                try:
+                    result=subprocess.run(['systemctl',*args,'list-units','--type=service','--all','--no-pager','--no-legend','--plain'],capture_output=True,text=True,timeout=3)
+                    if result.returncode: add(scope+' | indisponível')
+                    else:
+                        for line in result.stdout.splitlines(): add(scope+' | '+line.strip())
+                except (OSError,subprocess.TimeoutExpired): add(scope+' | indisponível')
+        if not listing.get_first_child(): add('Nenhum registro disponível.')
     def change_iface(self,*args):
         item=self.interfaces.get_selected_item()
         self.iface=item.get_string() if item else None
