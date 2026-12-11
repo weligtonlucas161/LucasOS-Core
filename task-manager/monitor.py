@@ -132,6 +132,30 @@ class Monitor(Adw.Application):
                 if i==0: cr.move_to(x,y)
                 else: cr.line_to(x,y)
             cr.stroke()
+    def temperatures(self):
+        import glob
+        groups={k:[] for k in ('CPU','GPU','Memória','Disco')}
+        for path in sorted(glob.glob('/sys/class/hwmon/hwmon*')):
+            base=Path(path)
+            try: driver=(base/'name').read_text().strip()
+            except OSError: continue
+            device=os.path.realpath(base/'device')
+            if driver in ('coretemp','k10temp','zenpower','cpu_thermal','k8temp'): group='CPU'
+            elif driver in ('amdgpu','nouveau','i915','xe','nvidia') or '/drm/' in device: group='GPU'
+            elif driver in ('jc42','spd5118','ts5111','dimmtemp'): group='Memória'
+            elif driver in ('nvme','drivetemp'): group='Disco'
+            else: continue
+            for sensor in sorted(base.glob('temp*_input')):
+                try:
+                    value=float(sensor.read_text().strip())/1000
+                    if not math.isfinite(value) or not -50<=value<=200: continue
+                    labelpath=base/(sensor.name.replace('_input','_label'))
+                    try: label=labelpath.read_text().strip()
+                    except OSError: label=sensor.name.replace('_input','')
+                    identity=Path(device).name if device else base.name
+                    groups[group].append(f'{driver} ({identity}) — {label}: {value:.1f} °C')
+                except (OSError,ValueError): continue
+        return groups
     def tick(self):
         now=time.monotonic(); dt=max(.001,now-self.last); self.last=now
         cpu=psutil.cpu_percent(); mem=psutil.virtual_memory(); swap=psutil.swap_memory()
@@ -153,6 +177,10 @@ class Monitor(Adw.Application):
         labels={'CPU':f'{cpu:.1f}%','Memória':f'{mem.percent:.1f}%','Disco':f'{rd+wr:.2f} MB/s','Rede':f'↓ {rate(rx)}\n↑ {rate(tx)}','GPU':f'{gpu:.1f}%' if gpu is not None else 'Indisponível'}
         for k,v in labels.items(): self.buttons[k].set_label(k+'\n'+v)
         details={'CPU':f'Utilização: {cpu:.1f}%\nNúcleos lógicos: {psutil.cpu_count()}','Memória':f'Em uso: {mem.used/2**30:.2f} GiB\nTotal: {mem.total/2**30:.2f} GiB\nDisponível: {mem.available/2**30:.2f} GiB\nSwap: {swap.used/2**30:.2f} GiB','Disco':f'Leitura: {rd:.2f} MB/s\nGravação: {wr:.2f} MB/s','Rede':f'Recebimento: {rate(rx)}\nEnvio: {rate(tx)}\nTotal recebido: {a.bytes_recv/1e9:.3f} GB\nTotal enviado: {a.bytes_sent/1e9:.3f} GB' if a else 'Interface indisponível','GPU':labels['GPU']}
+        temps=self.temperatures()
+        if self.current in temps:
+            readings=temps[self.current]
+            details[self.current]+='\n\nTemperaturas\n'+('\n'.join(readings) if readings else 'Não disponível — sensor não exposto pelo driver')
         self.detail.set_label(details[self.current]); self.graph.queue_draw(); self.status.set_label(f'CPU: {cpu:.1f}%  |  RAM: {mem.percent:.1f}%')
         if self.stack.get_visible_child_name()=='processes':
             while self.list.get_first_child(): self.list.remove(self.list.get_first_child())
