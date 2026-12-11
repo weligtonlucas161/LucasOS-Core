@@ -2,7 +2,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL https://raw.githubusercontent.com/weligtonlucas161/LucasOS-Core/a8be1af6af771e2ade8081045fec72334826b3a1/task-manager/monitor.py -o "$tmp/monitor.py"
+curl -fsSL https://raw.githubusercontent.com/weligtonlucas161/LucasOS-Core/930010ce243383c52c2e7675bb6e7b239cbd2e69/task-manager/monitor.py -o "$tmp/monitor.py"
 sudo apt-get update
 sudo apt-get install -y python3-gi python3-gi-cairo python3-psutil gir1.2-gtk-4.0 gir1.2-adw-1
 /usr/bin/python3 -m py_compile "$tmp/monitor.py"
