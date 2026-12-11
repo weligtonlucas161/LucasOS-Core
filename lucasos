@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+base=https://raw.githubusercontent.com/weligtonlucas161/LucasOS-Core
+state=/var/lib/lucasos
+version=$(cat "$state/version" 2>/dev/null || echo 0.1.0)
+case "${1:-}" in
+version) echo "$version";;
+history) cat "$state/history" 2>/dev/null || true;;
+check|update)
+  if [[ "$version" == 0.1.1 ]]; then echo "Versão 0.1.1 instalada."; exit 0; fi
+  [[ "$version" == 0.1.0 ]] || { echo "Versão desconhecida"; exit 1; }
+  echo "Atualização disponível: 0.1.1"
+  [[ "$1" == update ]] || exit 0
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL "$base/fed0381025d3ca2afbdbd213b447bd056e179ac3/updates/0.1.1.sh" -o "$tmp/update.sh"
+  bash -n "$tmp/update.sh"
+  sudo -v
+  sudo install -d -m 0755 "$state"
+  sudo tar -czf "$state/apt-before-0.1.1.tar.gz" -C / etc/apt
+  dpkg-query -W | sudo tee "$state/packages-before-0.1.1.txt" >/dev/null
+  bash "$tmp/update.sh"
+  printf '%s\n' 0.1.1 | sudo tee "$state/version" >/dev/null
+  printf '%s %s\n' "$(date -Is)" 0.1.1 | sudo tee -a "$state/history" >/dev/null
+  ;;
+*) echo "Uso: lucasos {check|update|version|history}"; exit 1;;
+esac
